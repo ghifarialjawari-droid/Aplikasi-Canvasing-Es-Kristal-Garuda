@@ -73,6 +73,7 @@ export const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.openstreetmap.fr/api/interpreter',
 ];
 
 const villageCacheKey = (depotName: string, lat: number, lng: number, radiusKm: number) =>
@@ -88,19 +89,59 @@ export function loadCachedVillages(depotName: string, lat: number, lng: number, 
   } catch { return null; }
 }
 
-async function overpassQuery(query: string): Promise<any> {
-  let lastErr: unknown = null;
+const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
+
+// Membaca balasan Overpass dalam bentuk apa pun:
+// - JSON (yang diminta),
+// - XML OSM (sebagian server mengabaikan permintaan JSON, datanya tetap valid),
+// - halaman error HTML/XHTML (server sibuk/menolak) -> dianggap gagal dengan alasan yang jelas.
+export function parseOverpassText(text: string): { elements: any[] } {
+  const t = String(text || '').trim();
+  if (t.startsWith('{')) {
+    const j = JSON.parse(t);
+    const els = Array.isArray(j.elements) ? j.elements : [];
+    if (els.length === 0 && j.remark) throw new Error(`server melaporkan: ${String(j.remark).slice(0, 80)}`);
+    return { elements: els };
+  }
+  if (t.startsWith('<')) {
+    if (/<osm[\s>]/.test(t)) {
+      const doc = new DOMParser().parseFromString(t, 'text/xml');
+      const elements = Array.from(doc.getElementsByTagName('node')).map((n) => {
+        const tags: Record<string, string> = {};
+        Array.from(n.getElementsByTagName('tag')).forEach((tg) => { tags[tg.getAttribute('k') || ''] = tg.getAttribute('v') || ''; });
+        return { type: 'node', lat: Number(n.getAttribute('lat')), lon: Number(n.getAttribute('lon')), tags };
+      });
+      const remark = doc.getElementsByTagName('remark')[0];
+      if (elements.length === 0 && remark) throw new Error(`server melaporkan: ${String(remark.textContent || '').slice(0, 80)}`);
+      return { elements };
+    }
+    if (/too busy|rate_limited|too many|dispatcher/i.test(t)) throw new Error('server sibuk (terlalu banyak permintaan)');
+    throw new Error('balasan bukan data peta (halaman error)');
+  }
+  throw new Error('balasan tidak dikenali');
+}
+
+async function overpassQuery(query: string): Promise<{ elements: any[] }> {
+  const problems: string[] = [];
   for (const endpoint of OVERPASS_ENDPOINTS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000);
     try {
       // application/x-www-form-urlencoded = permintaan "sederhana" (tanpa preflight CORS)
-      return await fetchJson(endpoint, {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'data=' + encodeURIComponent(query),
-      }, 30000);
-    } catch (e) { lastErr = e; }
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return parseOverpassText(await res.text());
+    } catch (e) {
+      const msg = e instanceof Error ? (e.name === 'AbortError' ? 'terlalu lama (timeout)' : e.message) : String(e);
+      problems.push(`${hostOf(endpoint)}: ${msg}`);
+    } finally { clearTimeout(timer); }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  throw new Error(problems.join('; '));
 }
 
 // Mengambil desa/kelurahan di sekitar depot dari titik place=village/suburb di OSM
