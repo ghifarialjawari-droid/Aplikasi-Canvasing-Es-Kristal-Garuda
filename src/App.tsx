@@ -11,6 +11,10 @@ import { localDateStr, localMonthStr, formatHHmm, normalizeTimeStr } from './lib
 import { getTargetForMonth, buildTargetHistory } from './lib/targets';
 import { OutboxOp, loadOutbox, enqueueOp, applyOutbox, isPending, OUTBOX_KEY } from './lib/outbox';
 import { pickDailyRecord, uniqueDailyRecords, sortAttendanceDesc, sortVisitsDesc, sameList } from './lib/records';
+import {
+  checkInStatus, scheduleSummary, minutesOfDay, loadStored, storeJson, removeStored,
+  KNOWN_SETTINGS_KEY, PENDING_SETTINGS_KEY, newAttendanceId
+} from './lib/attendance';
 
 // AdminDashboard (pakai recharts) dan AdminMap (pakai leaflet) sengaja
 // dimuat "lazy" - hanya di-download saat Admin benar-benar membuka halaman
@@ -367,6 +371,20 @@ const db = {
   // untuk memastikan penyimpanan benar-benar sampai & untuk penyegaran
   // berkala. Beberapa koleksi diambil dalam satu permintaan (getMany); kalau
   // Code.gs di server masih versi lama, otomatis diambil satu per satu.
+  // Membaca jadwal absensi LANGSUNG dari server dengan batas waktu singkat (8 detik,
+  // tanpa pengulangan). Dipakai tepat sebelum absen masuk supaya status Tepat Waktu/
+  // Terlambat selalu memakai jadwal terbaru, bukan salinan lama di HP.
+  async fetchSettingsQuick(): Promise<{ ok: boolean, rows: any[] }> {
+    if (!GAS_API_URL) {
+      try { return { ok: true, rows: JSON.parse(localStorage.getItem('esgaruda_settings') || '[]') }; } catch { return { ok: true, rows: [] }; }
+    }
+    try {
+      const res = await fetchWithTimeout(`${GAS_API_URL}?action=get&collection=settings&key=${encodeURIComponent(GAS_API_KEY)}&_=${Date.now()}`, {}, 8000);
+      const json = await res.json();
+      if (Array.isArray(json)) return { ok: true, rows: json };
+    } catch { /* jatuh ke hasil gagal di bawah */ }
+    return { ok: false, rows: [] };
+  },
   async fetchFresh(collections: string[]): Promise<{ ok: boolean, data: Record<string, any[]>, error?: string }> {
     if (!GAS_API_URL) {
       const data: Record<string, any[]> = {};
@@ -601,7 +619,7 @@ const PegawaiDashboard = ({
       const startMinutes = timeToMinutes(attendanceSettings.checkInStart);
       const endMinutes = timeToMinutes(attendanceSettings.checkInEnd);
       if (nowMinutes < startMinutes) scheduleHint = `Absen masuk dibuka mulai pukul ${attendanceSettings.checkInStart}.`;
-      else if (nowMinutes > endMinutes || nowMinutes > startMinutes + attendanceSettings.toleranceMinutes) {
+      else if (checkInStatus(attendanceSettings, nowMinutes) === 'Terlambat') {
         scheduleHint = `Sudah lewat jam masuk. Anda tetap bisa absen, tetapi tercatat Terlambat.`;
       }
     } else if (!attendanceToday.checkOutTime) {
@@ -949,14 +967,22 @@ const CanvassingForm = ({ user, onSubmit, businessTypes }: { user: User, onSubmi
 
 const ALL_DAY_NAMES = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
 
-const AttendanceScheduleForm = ({ settings, onSave }: { settings: AttendanceSettings, onSave: (s: AttendanceSettings) => Promise<SaveStatus> | void }) => {
+const AttendanceScheduleForm = ({ settings, onSave, pending = false }: { settings: AttendanceSettings, onSave: (s: AttendanceSettings) => Promise<SaveStatus> | void, pending?: boolean }) => {
   const [form, setForm] = useState<AttendanceSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<SaveStatus | null>(null);
 
-  // Ikuti pengaturan terbaru dari server (mis. dimuat setelah form terbuka,
-  // atau diubah Admin lain). Hanya berubah kalau isinya memang berbeda.
-  useEffect(() => { setForm(settings); }, [settings]);
+  // Ikuti pengaturan terbaru dari server (mis. dimuat setelah form terbuka, atau diubah Admin lain),
+  // TETAPI jangan menghapus isian yang sedang Anda ubah dan belum disimpan.
+  const baseRef = useRef<AttendanceSettings>(settings);
+  useEffect(() => {
+    setForm((current) => (settingsEqual(current, baseRef.current) ? settings : current));
+    baseRef.current = settings;
+  }, [settings]);
+
+  const dirty = !settingsEqual(form, settings);
+  const activeChanged = form.isActive !== settings.isActive;
+  const summary = scheduleSummary(form);
 
   const toggleDay = (day: string) => {
     setForm((prev) => ({
@@ -992,19 +1018,23 @@ const AttendanceScheduleForm = ({ settings, onSave }: { settings: AttendanceSett
   return (
     <form onSubmit={handleSave} className="space-y-4">
       <Card className="p-5">
-        <div className="flex items-center justify-between mb-4 pb-3 border-b">
-          <div>
-            <h3 className="font-bold text-slate-800">Status Aturan Jadwal</h3>
-            <p className="text-xs text-slate-500 mt-0.5">Kalau dimatikan, pegawai bisa absen kapan saja tanpa batasan jam.</p>
+        <div className="mb-4 pb-3 border-b">
+          <h3 className="font-bold text-slate-800">Status Aturan Jadwal</h3>
+          <p className="text-xs text-slate-500 mt-0.5">Kalau dinonaktifkan, pegawai bisa absen kapan saja tanpa batasan jam dan semua absen dianggap Tepat Waktu.</p>
+          <div className="flex flex-wrap items-center gap-3 mt-3">
+            <span className={`px-3 py-2 rounded-xl text-sm font-bold flex items-center gap-2 ${form.isActive ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
+              {form.isActive ? <Power size={16} /> : <PowerOff size={16} />}
+              {form.isActive ? 'Aturan jadwal sedang AKTIF' : 'Aturan jadwal sedang NONAKTIF'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setForm({ ...form, isActive: !form.isActive })}
+              className={`px-4 py-2 rounded-xl font-semibold text-sm border-2 ${form.isActive ? 'border-red-200 text-red-600 hover:bg-red-50' : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'}`}
+            >
+              {form.isActive ? 'Nonaktifkan' : 'Aktifkan'}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setForm({ ...form, isActive: !form.isActive })}
-            className={`px-4 py-2 rounded-xl font-semibold text-sm flex items-center gap-2 ${form.isActive ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}`}
-          >
-            {form.isActive ? <Power size={16} /> : <PowerOff size={16} />}
-            {form.isActive ? 'Aktif' : 'Nonaktif'}
-          </button>
+          {activeChanged && <p className="text-xs text-amber-700 mt-2">Perubahan status ini belum disimpan. Tekan "Simpan Pengaturan Jadwal" di bawah.</p>}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4">
@@ -1018,7 +1048,7 @@ const AttendanceScheduleForm = ({ settings, onSave }: { settings: AttendanceSett
           onChange={(e: any) => setForm({ ...form, toleranceMinutes: Math.max(0, Number(e.target.value)) })}
         />
 
-        <div className="mb-2">
+        <div className="mb-4">
           <label className="block text-sm font-medium text-slate-600 mb-2">Hari Kerja Aktif</label>
           <div className="flex flex-wrap gap-2">
             {ALL_DAY_NAMES.map((day) => (
@@ -1031,9 +1061,27 @@ const AttendanceScheduleForm = ({ settings, onSave }: { settings: AttendanceSett
             ))}
           </div>
         </div>
+
+        {form.isActive && (
+          <div className="bg-blue-50 border border-blue-100 text-blue-900 rounded-xl p-3 text-sm space-y-1">
+            <p className="font-semibold">Aturan yang akan berlaku:</p>
+            <p>Absen masuk dibuka pukul <b>{summary.opensAt}</b>. Dihitung <b>Tepat Waktu sampai {summary.onTimeUntil}</b>{summary.limitedByEnd ? ' (dibatasi Batas Akhir Jam Masuk)' : ` (${summary.opensAt} + toleransi ${form.toleranceMinutes} menit)`}. Lewat dari itu tercatat <b>Terlambat</b>.</p>
+            <p>Absen pulang dibuka pukul <b>{summary.checkOutOpens}</b> dan ditutup pukul <b>{summary.checkOutCloses}</b>.</p>
+          </div>
+        )}
       </Card>
 
+      {pending && (
+        <div className="p-3 rounded-xl text-sm font-medium border bg-amber-50 text-amber-800 border-amber-200">
+          Perubahan terakhir belum terbukti tersimpan di server. Aplikasi mengirim ulang otomatis; biarkan aplikasi terbuka dan pastikan internet aktif.
+        </div>
+      )}
+      {dirty && !saving && <p className="text-xs text-amber-700 font-medium">Ada perubahan yang belum disimpan.</p>}
+
       <Button type="submit" variant="primary" disabled={saving}>{saving ? 'Menyimpan & memeriksa ke server...' : 'Simpan Pengaturan Jadwal'}</Button>
+      {dirty && !saving && (
+        <button type="button" onClick={() => { setForm(settings); setResult(null); }} className="w-full text-sm font-semibold text-slate-500 hover:text-slate-700">Batalkan perubahan</button>
+      )}
       {result && (
         <div className={`p-3 rounded-xl text-sm font-medium border ${result.status === 'ok' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : result.status === 'warn' ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-red-50 text-red-700 border-red-200'}`}>
           {result.status === 'ok' ? '✓ ' : '⚠ '}{result.message}
@@ -1044,10 +1092,10 @@ const AttendanceScheduleForm = ({ settings, onSave }: { settings: AttendanceSett
 };
 
 const AdminAttendance = ({
-  attendance, users, attendanceSettings, onUpdateSettings, onRefresh, lastSynced
+  attendance, users, attendanceSettings, onUpdateSettings, onRefresh, lastSynced, settingsPending
 }: {
   attendance: Attendance[], users: User[], attendanceSettings: AttendanceSettings, onUpdateSettings: (s: AttendanceSettings) => Promise<SaveStatus> | void,
-  onRefresh: () => Promise<void> | void, lastSynced: Date | null
+  onRefresh: () => Promise<void> | void, lastSynced: Date | null, settingsPending?: boolean
 }) => {
   const todayStr = localDateStr();
   const [refreshing, setRefreshing] = useState(false);
@@ -1097,7 +1145,7 @@ const AdminAttendance = ({
       </div>
 
       {innerTab === 'jadwal' ? (
-        <AttendanceScheduleForm settings={attendanceSettings} onSave={onUpdateSettings} />
+        <AttendanceScheduleForm settings={attendanceSettings} onSave={onUpdateSettings} pending={!!settingsPending} />
       ) : (
         <>
           <Card className="p-5">
@@ -1755,7 +1803,19 @@ export default function App() {
   const [attendance, setAttendance] = useState<Attendance[]>([]);
   const [targets, setTargets] = useState<Target[]>([]);
   const [businessTypes, setBusinessTypes] = useState<string[]>(defaultBusinessTypes);
-  const [attendanceSettings, setAttendanceSettings] = useState<AttendanceSettings>(defaultAttendanceSettings);
+  // Jadwal absen: mulai dari perubahan Admin yang belum terkirim, lalu salinan terakhir dari server,
+  // baru jadwal bawaan. Dengan begitu HP tidak memakai jadwal bawaan hanya karena sinyal lemah saat dibuka.
+  const [attendanceSettings, setAttendanceSettings] = useState<AttendanceSettings>(() => {
+    const pending = loadStored(PENDING_SETTINGS_KEY);
+    if (pending) return sanitizeAttendanceSettings(pending);
+    const known = loadStored(KNOWN_SETTINGS_KEY);
+    return known ? sanitizeAttendanceSettings(known) : defaultAttendanceSettings;
+  });
+  const pendingSettingsRef = useRef<AttendanceSettings | null>((() => { const p = loadStored(PENDING_SETTINGS_KEY); return p ? sanitizeAttendanceSettings(p) : null; })());
+  const [settingsPending, setSettingsPending] = useState<boolean>(!!pendingSettingsRef.current);
+  const settingsReadyRef = useRef<boolean>(!!loadStored(KNOWN_SETTINGS_KEY) || !!loadStored(PENDING_SETTINGS_KEY));
+  const settingsFlushingRef = useRef(false);
+  const flushPendingSettingsRef = useRef<() => Promise<SaveStatus | null>>(async () => null);
   const [currentTab, setCurrentTab] = useState<'home' | 'canvassing' | 'history' | 'customers' | 'map'>('home');
   const [adminTab, setAdminTab] = useState<'dashboard' | 'map' | 'employees' | 'attendance' | 'reports' | 'canvasing' | 'customers' | 'market'>('dashboard');
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
@@ -1812,6 +1872,7 @@ export default function App() {
     const goOnline = () => {
       setIsOnline(true);
       flushOutboxRef.current();
+      flushPendingSettingsRef.current();
       refreshDataRef.current(true);
     };
     const goOffline = () => setIsOnline(false);
@@ -1867,7 +1928,15 @@ export default function App() {
       setAttendanceLoaded(true);
     });
     settingsPromise.then((loadedSettings) => {
-      setAttendanceSettings(loadedSettings && loadedSettings.length > 0 ? sanitizeAttendanceSettings(loadedSettings[0]) : defaultAttendanceSettings);
+      if (pendingSettingsRef.current) return; // jangan timpa perubahan Admin yang belum terkirim
+      if (loadedSettings && loadedSettings.length > 0) {
+        const fromServer = sanitizeAttendanceSettings(loadedSettings[0]);
+        setAttendanceSettings(fromServer);
+        storeJson(KNOWN_SETTINGS_KEY, fromServer);
+        settingsReadyRef.current = true;
+      } else if (!settingsReadyRef.current) {
+        setAttendanceSettings(defaultAttendanceSettings);
+      }
     });
     targetsPromise.then((loadedTargets) => {
       setTargets(loadedTargets || []);
@@ -1997,7 +2066,10 @@ export default function App() {
     }
     if (data.settings && data.settings.length > 0) {
       const next = sanitizeAttendanceSettings(data.settings[0]);
-      setAttendanceSettings((prev) => (settingsEqual(prev, next) ? prev : next));
+      storeJson(KNOWN_SETTINGS_KEY, next);
+      settingsReadyRef.current = true;
+      // Perubahan Admin yang belum terbukti tersimpan tidak boleh ditimpa jadwal lama dari server
+      if (!pendingSettingsRef.current) setAttendanceSettings((prev) => (settingsEqual(prev, next) ? prev : next));
     }
     if (Array.isArray(data.targets)) {
       const next = data.targets as Target[];
@@ -2029,24 +2101,54 @@ export default function App() {
     });
   };
 
+  // Mengirim perubahan jadwal yang tertunda ke server lalu memastikannya benar-benar
+  // tersimpan (dibaca ulang & dibandingkan). Aman dipanggil berulang: hasilnya sama.
+  const flushPendingSettings = async (): Promise<SaveStatus | null> => {
+    const pend = pendingSettingsRef.current;
+    if (!pend) return null;
+    if (settingsFlushingRef.current) return null;
+    settingsFlushingRef.current = true;
+    try {
+      const result = await trackWrite(() => db.save('settings', [pend]));
+      if (!result.ok) {
+        return { status: 'error', message: 'Belum tersimpan di server (koneksi bermasalah). Pengaturan ini tersimpan di HP ini dan dikirim ulang otomatis. Biarkan aplikasi terbuka dan pastikan internet aktif.' };
+      }
+      const fresh = await db.fetchFresh(['settings']);
+      if (!fresh.ok) {
+        return { status: 'warn', message: 'Terkirim, tetapi belum bisa dipastikan tersimpan di server (koneksi bermasalah). Aplikasi memeriksanya lagi otomatis.' };
+      }
+      const rows = fresh.data.settings || [];
+      if (pendingSettingsRef.current !== pend) return null; // sudah ada perubahan yang lebih baru; biar yang baru diproses
+      if (rows.length > 0 && settingsEqual(pend, sanitizeAttendanceSettings(rows[0]))) {
+        pendingSettingsRef.current = null;
+        removeStored(PENDING_SETTINGS_KEY);
+        storeJson(KNOWN_SETTINGS_KEY, pend);
+        setSettingsPending(false);
+        showNotice('success', 'Pengaturan absensi tersimpan & langsung aktif.');
+        return { status: 'ok', message: 'Tersimpan di server dan langsung aktif. Akun lain menerimanya otomatis (paling lama sekitar 1 menit, atau seketika saat aplikasinya dibuka).' };
+      }
+      // Server menyimpan isi yang berbeda: kemungkinan Code.gs lama. Berhenti mengulang agar tidak menimpa terus.
+      pendingSettingsRef.current = null;
+      removeStored(PENDING_SETTINGS_KEY);
+      setSettingsPending(false);
+      return { status: 'warn', message: 'Terkirim ke server, tetapi isi yang tersimpan di Google Sheets berbeda dari yang Anda isi. Pastikan Code.gs versi terbaru sudah di-deploy (Deploy > Manage deployments > New version).' };
+    } finally {
+      settingsFlushingRef.current = false;
+    }
+  };
+  flushPendingSettingsRef.current = flushPendingSettings;
+
   const handleUpdateAttendanceSettings = async (newSettings: AttendanceSettings): Promise<SaveStatus> => {
     const clean = sanitizeAttendanceSettings(newSettings);
     setAttendanceSettings(clean); // langsung aktif di akun ini
-    const result = await syncToDB('settings', [clean]);
-    if (!result.ok) {
-      return { status: 'error', message: 'Gagal menyimpan ke server. Pengaturan baru hanya aktif di perangkat ini. Periksa koneksi lalu simpan lagi.' };
-    }
-    // Pastikan benar-benar tersimpan: ambil ulang dari server & bandingkan
-    const fresh = await db.fetchFresh(['settings']);
-    if (!fresh.ok) {
-      return { status: 'warn', message: 'Terkirim, tetapi belum bisa dipastikan tersimpan di server (koneksi bermasalah). Coba buka ulang halaman ini untuk memeriksa.' };
-    }
-    const rows = fresh.data.settings || [];
-    if (rows.length === 0 || !settingsEqual(clean, sanitizeAttendanceSettings(rows[0]))) {
-      return { status: 'warn', message: 'Terkirim ke server, tetapi isi yang tersimpan di Google Sheets berbeda dari yang Anda isi. Pastikan Code.gs versi terbaru sudah di-deploy (Deploy > Manage deployments > New version).' };
-    }
-    showNotice('success', 'Pengaturan absensi tersimpan & langsung aktif.');
-    return { status: 'ok', message: 'Tersimpan di server dan langsung aktif. Akun lain menerimanya otomatis (paling lama sekitar 1 menit, atau seketika saat aplikasinya dibuka).' };
+    // Dicatat dulu sebagai "belum terkirim": kalau koneksi putus atau aplikasi ditutup,
+    // perubahan ini tidak hilang dan tidak ditimpa jadwal lama dari server.
+    pendingSettingsRef.current = clean;
+    storeJson(PENDING_SETTINGS_KEY, clean);
+    setSettingsPending(true);
+    for (let i = 0; i < 100 && settingsFlushingRef.current; i++) await new Promise((r) => setTimeout(r, 300));
+    const res = await flushPendingSettings();
+    return res || { status: 'warn', message: 'Perubahan masih dikirim ke server. Status akan diperbarui otomatis.' };
   };
 
   const handleUpdateTargets = async (newTargets: Target[]): Promise<SaveStatus> => {
@@ -2186,31 +2288,54 @@ export default function App() {
   const attendanceToday = user ? pickDailyRecord(attendance, user.id, todayStr) : null;
   const attendancePending = !!user && outbox.some(o => o.collection === 'attendance' && o.action !== 'delete' && o.item && o.item.pegawaiId === user.id && o.item.date === todayStr);
 
-  const handleCheckIn = () => {
+  const handleCheckIn = async () => {
     if (!user) return;
     if (!('geolocation' in navigator)) { alert('Browser tidak mendukung GPS.'); return; }
 
-    if (attendanceSettings.isActive) {
-      const now = new Date();
-      const todayName = DAY_NAMES_ID[now.getDay()];
-      if (!attendanceSettings.activeDays.includes(todayName)) {
+    // Waktu absen = saat tombol ditekan. Menunggu GPS/jaringan (bisa puluhan detik)
+    // tidak boleh membuat pegawai yang menekan tombol pukul 08:14 tercatat terlambat.
+    const tapAt = new Date();
+    setAttendanceLoading(true);
+
+    // Pakai jadwal TERBARU dari server saat ini juga. Salinan di HP bisa basi atau masih jadwal bawaan.
+    let settings = attendanceSettings;
+    const latest = await db.fetchSettingsQuick();
+    if (latest.ok) {
+      if (latest.rows.length > 0) {
+        settings = sanitizeAttendanceSettings(latest.rows[0]);
+        storeJson(KNOWN_SETTINGS_KEY, settings);
+        if (!pendingSettingsRef.current) setAttendanceSettings((prev) => (settingsEqual(prev, settings) ? prev : settings));
+      }
+      settingsReadyRef.current = true;
+    } else if (!settingsReadyRef.current) {
+      // Belum pernah berhasil membaca jadwal: jangan menebak (bisa salah menilai terlambat).
+      setAttendanceLoading(false);
+      alert('Jadwal absensi belum berhasil dimuat dari server. Periksa sinyal internet lalu coba lagi.');
+      return;
+    }
+
+    if (settings.isActive) {
+      const todayName = DAY_NAMES_ID[tapAt.getDay()];
+      if (!settings.activeDays.includes(todayName)) {
+        setAttendanceLoading(false);
         alert(`Hari ini (${todayName}) bukan hari kerja aktif untuk absensi.`);
         return;
       }
-      const nowMinutes = now.getHours() * 60 + now.getMinutes();
-      const startMinutes = timeToMinutes(attendanceSettings.checkInStart);
-      const endMinutes = timeToMinutes(attendanceSettings.checkInEnd);
+      const nowMinutes = minutesOfDay(tapAt);
+      const startMinutes = timeToMinutes(settings.checkInStart);
+      const endMinutes = timeToMinutes(settings.checkInEnd);
       if (nowMinutes < startMinutes) {
-        alert(`Waktu absensi masuk belum dibuka. Absen masuk dibuka mulai pukul ${attendanceSettings.checkInStart}.`);
+        setAttendanceLoading(false);
+        alert(`Waktu absensi masuk belum dibuka. Absen masuk dibuka mulai pukul ${settings.checkInStart}.`);
         return;
       }
       // Lewat batas jam masuk: tetap boleh absen, tetapi tercatat "Terlambat"
-      if (nowMinutes > endMinutes && !window.confirm(`Batas jam masuk (${attendanceSettings.checkInEnd}) sudah lewat. Absen tetap dicatat sebagai TERLAMBAT. Lanjutkan?`)) {
+      if (nowMinutes > endMinutes && !window.confirm(`Batas jam masuk (${settings.checkInEnd}) sudah lewat. Absen tetap dicatat sebagai TERLAMBAT. Lanjutkan?`)) {
+        setAttendanceLoading(false);
         return;
       }
     }
 
-    setAttendanceLoading(true);
     requestLocation(
       async (pos) => {
         // Pastikan belum tercatat (mis. sudah absen dari HP lain, atau data di HP
@@ -2227,20 +2352,12 @@ export default function App() {
           }
         }
 
-        const now = new Date();
-        const timeStr = formatHHmm(now);
-        let status: Attendance['status'] = 'Tepat Waktu';
-        if (attendanceSettings.isActive) {
-          const nowMinutes = now.getHours() * 60 + now.getMinutes();
-          const startMinutes = timeToMinutes(attendanceSettings.checkInStart);
-          const endMinutes = timeToMinutes(attendanceSettings.checkInEnd);
-          status = (nowMinutes > startMinutes + attendanceSettings.toleranceMinutes || nowMinutes > endMinutes) ? 'Terlambat' : 'Tepat Waktu';
-        }
+        const status: Attendance['status'] = checkInStatus(settings, minutesOfDay(tapAt));
         const newAtt: Attendance = {
-          id: Date.now().toString(),
+          id: newAttendanceId(),
           pegawaiId: user.id,
-          date: localDateStr(now),
-          checkInTime: timeStr,
+          date: localDateStr(tapAt),
+          checkInTime: formatHHmm(tapAt),
           checkInLat: pos.coords.latitude,
           checkInLng: pos.coords.longitude,
           status,
@@ -2300,14 +2417,15 @@ export default function App() {
     if (!user) return;
     flushOutboxRef.current();
     refreshDataRef.current(true);
+    flushPendingSettingsRef.current();
     const onVisible = () => {
-      if (document.visibilityState === 'visible') { flushOutboxRef.current(); refreshDataRef.current(); }
+      if (document.visibilityState === 'visible') { flushOutboxRef.current(); flushPendingSettingsRef.current(); refreshDataRef.current(); }
     };
-    const onFocus = () => { flushOutboxRef.current(); refreshDataRef.current(); };
+    const onFocus = () => { flushOutboxRef.current(); flushPendingSettingsRef.current(); refreshDataRef.current(); };
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') refreshDataRef.current(true);
     }, 45000);
-    const retry = setInterval(() => flushOutboxRef.current(), 15000);
+    const retry = setInterval(() => { flushOutboxRef.current(); flushPendingSettingsRef.current(); }, 15000);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onFocus);
     return () => {
@@ -2381,7 +2499,7 @@ export default function App() {
             {adminTab === 'reports' && <AdminReports visits={visits} users={users} targets={targets} attendance={attendance} onEditVisit={handleEditVisit} />}
             {adminTab === 'market' && <AdminMarket visits={visits} users={users} onSaveGeo={handleSaveGeo} />}
           </Suspense>
-          {adminTab === 'attendance' && <AdminAttendance attendance={attendance} users={users} attendanceSettings={attendanceSettings} onUpdateSettings={handleUpdateAttendanceSettings} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} />}
+          {adminTab === 'attendance' && <AdminAttendance attendance={attendance} users={users} attendanceSettings={attendanceSettings} onUpdateSettings={handleUpdateAttendanceSettings} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} settingsPending={settingsPending} />}
           {adminTab === 'employees' && <AdminEmployees users={users} setUsers={handleUsersUpdate} addAuditLog={addAuditLog} targets={targets} onUpdateTargets={handleUpdateTargets} businessTypes={businessTypes} onUpdateBusinessTypes={handleUpdateBusinessTypes} />}
           {adminTab === 'customers' && <CustomerDatabase visits={visits} users={users} isAdmin={true} />}
           {adminTab === 'canvasing' && <AdminCanvasing user={user} users={users} businessTypes={businessTypes} visits={visits} targets={targets} onAddVisit={handleAddVisit} onEditVisit={handleEditVisit} onDeleteVisit={handleDeleteVisit} onUpdateTargets={handleUpdateTargets} />}
