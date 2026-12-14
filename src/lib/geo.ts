@@ -227,3 +227,54 @@ export function parseLatLngText(text: string): { lat: number, lng: number } | nu
   const lng = parseCoord(m[2]);
   return lat === null || lng === null ? null : { lat, lng };
 }
+
+// ---------- Batas jarak absensi dari depot ----------
+
+// Pegawai hanya bisa absen kalau berada dalam jarak ini dari titik depot cabangnya.
+export const ATTENDANCE_MAX_DISTANCE_M = 500;
+// Jenis absen yang dibatasi jaraknya. Ubah ke false untuk melepas pembatasan pada jenis itu.
+export const ATTENDANCE_DISTANCE_RULES = { checkIn: true, checkOut: true };
+// Keraguan GPS: akurasi yang dilaporkan HP dihitung sebagai "kelonggaran", tetapi maksimal sebesar ini,
+// supaya lokasi sangat kasar (menara seluler, akurasi ribuan meter) tidak meloloskan orang yang jauh.
+const MAX_ACCURACY_CREDIT_M = 200;
+
+export type AttendanceDistanceReason = 'ok' | 'no_depot' | 'approx_depot' | 'bad_gps' | 'too_far';
+
+export interface AttendanceDistanceResult {
+  allowed: boolean;
+  enforced: boolean;                 // false = aturan jarak tidak bisa diterapkan untuk depot ini
+  reason: AttendanceDistanceReason;
+  distanceM: number | null;
+  depot: Depot | null;
+  message: string;
+}
+
+export function formatDistance(m: number): string {
+  if (m < 1000) return `${Math.round(m)} m`;
+  return `${(m / 1000).toFixed(1).replace('.', ',')} km`;
+}
+
+// Memeriksa apakah posisi GPS pegawai cukup dekat dengan depotnya.
+// Aturan tidak diterapkan (absen tetap diizinkan) kalau depot tidak punya titik koordinat
+// atau titik koordinatnya masih perkiraan, karena jarak 500 m tidak bermakna dengan titik yang meleset.
+export function checkAttendanceDistance(
+  cabang: string | undefined | null, lat: unknown, lng: unknown, accuracyM?: number | null, maxM: number = ATTENDANCE_MAX_DISTANCE_M
+): AttendanceDistanceResult {
+  const depot = getDepot(cabang);
+  if (!depot) return { allowed: true, enforced: false, reason: 'no_depot', distanceM: null, depot: null, message: '' };
+  if (depot.approx) return { allowed: true, enforced: false, reason: 'approx_depot', distanceM: null, depot, message: '' };
+
+  const c = checkLocation(lat, lng);
+  if (!c.valid) {
+    return { allowed: false, enforced: true, reason: 'bad_gps', distanceM: null, depot, message: 'Lokasi GPS tidak terbaca dengan benar. Aktifkan GPS, pindah ke tempat terbuka, lalu coba lagi.' };
+  }
+  const distanceM = haversineKm(depot.lat, depot.lng, c.lat as number, c.lng as number) * 1000;
+  const credit = Math.max(0, Math.min(Number(accuracyM) || 0, MAX_ACCURACY_CREDIT_M));
+  if (distanceM - credit > maxM) {
+    return {
+      allowed: false, enforced: true, reason: 'too_far', distanceM, depot,
+      message: `Anda berada sekitar ${formatDistance(distanceM)} dari depot ${depot.name}. Absen hanya bisa dilakukan dalam jarak ${maxM} m dari depot. Dekati depot lalu coba lagi.`,
+    };
+  }
+  return { allowed: true, enforced: true, reason: 'ok', distanceM, depot, message: '' };
+}
