@@ -15,6 +15,10 @@ import {
   checkInStatus, scheduleSummary, minutesOfDay, loadStored, storeJson, removeStored,
   KNOWN_SETTINGS_KEY, PENDING_SETTINGS_KEY, newAttendanceId
 } from './lib/attendance';
+import {
+  loadPendingRenames, savePendingRenames, addPendingRename, applyRenames, renameInOutbox, renameInTargets, PendingRename
+} from './lib/renames';
+import { checkAttendanceDistance, ATTENDANCE_DISTANCE_RULES, ATTENDANCE_MAX_DISTANCE_M, getDepot } from './lib/geo';
 
 // AdminDashboard (pakai recharts) dan AdminMap (pakai leaflet) sengaja
 // dimuat "lazy" - hanya di-download saat Admin benar-benar membuka halaman
@@ -371,6 +375,22 @@ const db = {
   // untuk memastikan penyimpanan benar-benar sampai & untuk penyegaran
   // berkala. Beberapa koleksi diambil dalam satu permintaan (getMany); kalau
   // Code.gs di server masih versi lama, otomatis diambil satu per satu.
+  // Memindahkan semua kunjungan & absensi dari ID Login lama ke ID baru (satu perintah di server).
+  async renameUser(oldId: string, newId: string): Promise<{ ok: boolean, error?: string }> {
+    if (!GAS_API_URL) return { ok: true };
+    try {
+      const res = await fetchWithRetry(GAS_API_URL, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'renameUser', collection: 'visits', oldId, newId, key: GAS_API_KEY }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!json) return { ok: false, error: 'Respons server tidak dapat dibaca' };
+      if (json.error) return { ok: false, error: String(json.error) };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  },
   // Membaca jadwal absensi LANGSUNG dari server dengan batas waktu singkat (8 detik,
   // tanpa pengulangan). Dipakai tepat sebelum absen masuk supaya status Tepat Waktu/
   // Terlambat selalu memakai jadwal terbaru, bukan salinan lama di HP.
@@ -720,6 +740,15 @@ const PegawaiDashboard = ({
             </div>
           </div>
         )}
+        {(() => {
+          const depotRule = getDepot(user.cabang);
+          if (!depotRule || depotRule.approx || (attendanceToday && attendanceToday.checkOutTime)) return null;
+          return (
+            <p className="mt-3 text-xs text-slate-500 flex items-center gap-1">
+              <MapPin size={12} className="flex-shrink-0" /> Absen hanya bisa dilakukan dalam jarak {ATTENDANCE_MAX_DISTANCE_M} m dari depot {depotRule.name}.
+            </p>
+          );
+        })()}
         {attendanceToday && (
           attendancePending ? (
             <div className="mt-3 flex items-center gap-2 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-100 p-2.5 rounded-lg">
@@ -1227,13 +1256,13 @@ const AdminAttendance = ({
   );
 };
 
-const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets, businessTypes, onUpdateBusinessTypes }: { users: User[], setUsers: any, addAuditLog: any, targets: Target[], onUpdateTargets: (t: Target[]) => void, businessTypes: string[], onUpdateBusinessTypes: (b: string[]) => void }) => {
+const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets, businessTypes, onUpdateBusinessTypes, onRenameUserId }: { users: User[], setUsers: any, addAuditLog: any, targets: Target[], onUpdateTargets: (t: Target[]) => void, businessTypes: string[], onUpdateBusinessTypes: (b: string[]) => void, onRenameUserId?: (oldId: string, newId: string) => void }) => {
   const [newBusinessType, setNewBusinessType] = useState('');
   const [showModal, setShowModal] = useState<'add' | 'edit' | 'reset' | null>(null);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [formData, setFormData] = useState<any>({});
 
-  const cabangs = ['Pusat', 'Limbangan', 'Wanaraja', 'Tasikmalaya', 'Garut Kota', 'Ciawi'];
+  const cabangs = ['Pusat', 'Limbangan', 'Cibatu', 'Wanaraja', 'Tasikmalaya', 'Garut Kota', 'Ciawi'];
   const roles = ['admin', 'pegawai'];
 
   const handleOpenModal = (type: 'add' | 'edit' | 'reset', user: User | null = null) => {
@@ -1280,11 +1309,19 @@ const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets
         ? { ...u, ...formData, id: cleanId, name: cleanName, target: { visits: visitTarget, newCustomers: newCustomerTarget } }
         : u));
 
+      // Kalau ID Login diganti, data lama (kunjungan, absensi, antrean kirim) dipindahkan ke ID baru,
+      // dan semua target pegawai ini ikut memakai ID & nama baru.
+      const idChanged = cleanId !== selectedUser.id;
+      if (idChanged && onRenameUserId) onRenameUserId(selectedUser.id, cleanId);
+      const baseTargets = idChanged
+        ? renameInTargets(targets, selectedUser.id, cleanId, cleanName)
+        : targets.map(t => (t.scope === 'pegawai' && t.scopeId === selectedUser.id ? { ...t, scopeLabel: cleanName } : t));
+
       // Samakan dengan Target Canvasing bulan ini: perbarui kalau sudah ada, buat baru kalau belum.
       const thisMonthStr = localMonthStr();
-      const existingTarget = targets.find(t => t.period === 'bulanan' && t.scope === 'pegawai' && t.scopeId === selectedUser.id && t.startDate.slice(0, 7) === thisMonthStr);
+      const existingTarget = baseTargets.find(t => t.period === 'bulanan' && t.scope === 'pegawai' && t.scopeId === cleanId && t.startDate.slice(0, 7) === thisMonthStr);
       if (existingTarget) {
-        onUpdateTargets(targets.map(t => t.id === existingTarget.id ? { ...t, visitTarget, newCustomerTarget, scopeLabel: cleanName } : t));
+        onUpdateTargets(baseTargets.map(t => t.id === existingTarget.id ? { ...t, visitTarget, newCustomerTarget, scopeLabel: cleanName } : t));
       } else {
         const newTarget: Target = {
           id: Date.now().toString(),
@@ -1296,10 +1333,10 @@ const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets
           visitTarget,
           newCustomerTarget,
         };
-        onUpdateTargets([newTarget, ...targets]);
+        onUpdateTargets([newTarget, ...baseTargets]);
       }
 
-      addAuditLog('Edit Akun', `Mengubah profil/target pegawai: ${cleanName}`);
+      addAuditLog('Edit Akun', idChanged ? `Mengubah ID Login ${selectedUser.id} menjadi ${cleanId} (${cleanName}); data lama dipindahkan` : `Mengubah profil/target pegawai: ${cleanName}`);
     } else if (showModal === 'reset' && selectedUser) {
       if (formData.password.length < 8) return alert("Password minimal 8 karakter.");
       if (formData.password !== formData.confirm) return alert("Password tidak cocok!");
@@ -1815,6 +1852,12 @@ export default function App() {
   const [settingsPending, setSettingsPending] = useState<boolean>(!!pendingSettingsRef.current);
   const settingsReadyRef = useRef<boolean>(!!loadStored(KNOWN_SETTINGS_KEY) || !!loadStored(PENDING_SETTINGS_KEY));
   const settingsFlushingRef = useRef(false);
+  // Perubahan ID Login pegawai yang belum terkonfirmasi di server (data lama terus ditampilkan dengan ID barunya)
+  const pendingRenamesRef = useRef<PendingRename[]>(loadPendingRenames());
+  const renamesFlushingRef = useRef(false);
+  const flushRenamesRef = useRef<() => Promise<void>>(async () => {});
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
   const flushPendingSettingsRef = useRef<() => Promise<SaveStatus | null>>(async () => null);
   const [currentTab, setCurrentTab] = useState<'home' | 'canvassing' | 'history' | 'customers' | 'map'>('home');
   const [adminTab, setAdminTab] = useState<'dashboard' | 'map' | 'employees' | 'attendance' | 'reports' | 'canvasing' | 'customers' | 'market'>('dashboard');
@@ -1873,6 +1916,7 @@ export default function App() {
       setIsOnline(true);
       flushOutboxRef.current();
       flushPendingSettingsRef.current();
+      flushRenamesRef.current();
       refreshDataRef.current(true);
     };
     const goOffline = () => setIsOnline(false);
@@ -1921,10 +1965,10 @@ export default function App() {
     });
     visitsPromise.then((loadedVisits) => {
       const base = loadedVisits.length > 0 ? loadedVisits : (GAS_API_URL ? [] : defaultVisits);
-      setVisits(sortVisitsDesc(applyOutbox(base as Visit[], outboxRef.current, 'visits')));
+      setVisits(sortVisitsDesc(applyRenames(applyOutbox(base as Visit[], outboxRef.current, 'visits'), pendingRenamesRef.current)));
     });
     attendancePromise.then((loadedAttendance) => {
-      setAttendance(sortAttendanceDesc(applyOutbox((loadedAttendance || []) as Attendance[], outboxRef.current, 'attendance')));
+      setAttendance(sortAttendanceDesc(applyRenames(applyOutbox((loadedAttendance || []) as Attendance[], outboxRef.current, 'attendance'), pendingRenamesRef.current)));
       setAttendanceLoaded(true);
     });
     settingsPromise.then((loadedSettings) => {
@@ -2048,12 +2092,12 @@ export default function App() {
     // memuat kiriman itu); diterapkan pada penyegaran berikutnya.
     if (!flushingRef.current && opsDoneRef.current === doneAtStart) {
       if (Array.isArray(data.attendance)) {
-        const next = sortAttendanceDesc(applyOutbox(data.attendance as Attendance[], outboxRef.current, 'attendance'));
+        const next = sortAttendanceDesc(applyRenames(applyOutbox(data.attendance as Attendance[], outboxRef.current, 'attendance'), pendingRenamesRef.current));
         setAttendance((prev) => (sameList(prev, next) ? prev : next));
         setAttendanceLoaded(true);
       }
       if (Array.isArray(data.visits)) {
-        const next = sortVisitsDesc(applyOutbox(data.visits as Visit[], outboxRef.current, 'visits'));
+        const next = sortVisitsDesc(applyRenames(applyOutbox(data.visits as Visit[], outboxRef.current, 'visits'), pendingRenamesRef.current));
         setVisits((prev) => (sameList(prev, next) ? prev : next));
       }
     }
@@ -2063,6 +2107,15 @@ export default function App() {
     if (Array.isArray(data.users) && data.users.length > 0) {
       const next = data.users as User[];
       setUsers((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+      // ID Login akun ini sudah diganti/dihapus Admin: keluar supaya data baru tidak tercatat dengan ID lama
+      const me = userRef.current;
+      if (me && !next.some((u) => u.id === me.id)) {
+        setUser(null);
+        setCurrentTab('home');
+        setAdminTab('dashboard');
+        localStorage.removeItem('esgaruda_session');
+        alert('Akun Anda diubah atau dihapus oleh Admin. Silakan masuk lagi dengan ID Login yang baru.');
+      }
     }
     if (data.settings && data.settings.length > 0) {
       const next = sanitizeAttendanceSettings(data.settings[0]);
@@ -2081,6 +2134,52 @@ export default function App() {
     }
   };
   refreshDataRef.current = refreshData;
+
+  // Mengirim perubahan ID Login yang tertunda ke server (berurutan). Aman diulang: hasilnya sama.
+  const flushRenames = async () => {
+    if (renamesFlushingRef.current || pendingRenamesRef.current.length === 0) return;
+    renamesFlushingRef.current = true;
+    try {
+      while (pendingRenamesRef.current.length > 0) {
+        const r = pendingRenamesRef.current[0];
+        const result = await trackWrite(() => db.renameUser(r.oldId, r.newId));
+        if (!result.ok) {
+          console.error('Gagal memindahkan data pegawai:', result.error);
+          return; // dicoba lagi otomatis (data tetap tampil dengan ID baru di HP ini)
+        }
+        pendingRenamesRef.current = pendingRenamesRef.current.filter((x) => x !== r);
+        savePendingRenames(pendingRenamesRef.current);
+      }
+      showNotice('success', 'Data pegawai berhasil dipindahkan ke ID Login baru.');
+      refreshDataRef.current(true);
+    } finally {
+      renamesFlushingRef.current = false;
+    }
+  };
+  flushRenamesRef.current = flushRenames;
+
+  // ID Login pegawai diganti: seluruh kunjungan, absensi, antrean kirim, dan target ikut pindah ke ID baru.
+  const handleRenameUserId = (oldId: string, newId: string) => {
+    if (!oldId || !newId || oldId === newId) return;
+    setVisits((prev) => {
+      const next = prev.map((v) => (v.pegawaiId === oldId ? { ...v, pegawaiId: newId } : v));
+      persistList('visits', next);
+      return next;
+    });
+    setAttendance((prev) => {
+      const next = prev.map((a) => (a.pegawaiId === oldId ? { ...a, pegawaiId: newId } : a));
+      persistList('attendance', next);
+      return next;
+    });
+    commitOutbox(renameInOutbox(outboxRef.current, oldId, newId));
+    pendingRenamesRef.current = addPendingRename(pendingRenamesRef.current, oldId, newId);
+    savePendingRenames(pendingRenamesRef.current);
+    if (user && user.id === oldId) {
+      setUser({ ...user, id: newId });
+      localStorage.setItem('esgaruda_session', JSON.stringify({ id: newId, loginAt: Date.now() }));
+    }
+    flushRenamesRef.current();
+  };
 
   const handleUsersUpdate = (newUsers: User[]) => {
     // Hanya baris yang berubah yang dikirim (bukan menimpa seluruh sheet),
@@ -2338,6 +2437,11 @@ export default function App() {
 
     requestLocation(
       async (pos) => {
+        // Hanya boleh absen di sekitar depot cabangnya (maks. ATTENDANCE_MAX_DISTANCE_M)
+        if (ATTENDANCE_DISTANCE_RULES.checkIn) {
+          const dist = checkAttendanceDistance(user.cabang, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+          if (!dist.allowed) { setAttendanceLoading(false); alert(dist.message); return; }
+        }
         // Pastikan belum tercatat (mis. sudah absen dari HP lain, atau data di HP
         // ini belum diperbarui) supaya tidak terjadi absen ganda.
         const fresh = await db.fetchFresh(['attendance']);
@@ -2396,6 +2500,10 @@ export default function App() {
     setAttendanceLoading(true);
     requestLocation(
       (pos) => {
+        if (ATTENDANCE_DISTANCE_RULES.checkOut) {
+          const dist = checkAttendanceDistance(user.cabang, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+          if (!dist.allowed) { setAttendanceLoading(false); alert(dist.message); return; }
+        }
         const timeStr = formatHHmm();
         const updatedRecord = { ...attendanceToday, checkOutTime: timeStr, checkOutLat: pos.coords.latitude, checkOutLng: pos.coords.longitude };
         setAttendance((prev) => {
@@ -2418,6 +2526,7 @@ export default function App() {
     flushOutboxRef.current();
     refreshDataRef.current(true);
     flushPendingSettingsRef.current();
+    flushRenamesRef.current();
     const onVisible = () => {
       if (document.visibilityState === 'visible') { flushOutboxRef.current(); flushPendingSettingsRef.current(); refreshDataRef.current(); }
     };
@@ -2425,7 +2534,7 @@ export default function App() {
     const interval = setInterval(() => {
       if (document.visibilityState === 'visible') refreshDataRef.current(true);
     }, 45000);
-    const retry = setInterval(() => { flushOutboxRef.current(); flushPendingSettingsRef.current(); }, 15000);
+    const retry = setInterval(() => { flushOutboxRef.current(); flushPendingSettingsRef.current(); flushRenamesRef.current(); }, 15000);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onFocus);
     return () => {
@@ -2500,7 +2609,7 @@ export default function App() {
             {adminTab === 'market' && <AdminMarket visits={visits} users={users} onSaveGeo={handleSaveGeo} />}
           </Suspense>
           {adminTab === 'attendance' && <AdminAttendance attendance={attendance} users={users} attendanceSettings={attendanceSettings} onUpdateSettings={handleUpdateAttendanceSettings} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} settingsPending={settingsPending} />}
-          {adminTab === 'employees' && <AdminEmployees users={users} setUsers={handleUsersUpdate} addAuditLog={addAuditLog} targets={targets} onUpdateTargets={handleUpdateTargets} businessTypes={businessTypes} onUpdateBusinessTypes={handleUpdateBusinessTypes} />}
+          {adminTab === 'employees' && <AdminEmployees users={users} setUsers={handleUsersUpdate} addAuditLog={addAuditLog} targets={targets} onUpdateTargets={handleUpdateTargets} businessTypes={businessTypes} onUpdateBusinessTypes={handleUpdateBusinessTypes} onRenameUserId={handleRenameUserId} />}
           {adminTab === 'customers' && <CustomerDatabase visits={visits} users={users} isAdmin={true} />}
           {adminTab === 'canvasing' && <AdminCanvasing user={user} users={users} businessTypes={businessTypes} visits={visits} targets={targets} onAddVisit={handleAddVisit} onEditVisit={handleEditVisit} onDeleteVisit={handleDeleteVisit} onUpdateTargets={handleUpdateTargets} />}
         </main>
