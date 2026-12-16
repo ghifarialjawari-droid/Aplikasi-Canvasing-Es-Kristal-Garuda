@@ -16,9 +16,9 @@ import {
   KNOWN_SETTINGS_KEY, PENDING_SETTINGS_KEY, newAttendanceId
 } from './lib/attendance';
 import {
-  loadPendingRenames, savePendingRenames, addPendingRename, applyRenames, renameInOutbox, renameInTargets, PendingRename
+  loadPendingRenames, savePendingRenames, addPendingRename, applyRenames, renameInOutbox, renameInTargets, findOrphans, PendingRename
 } from './lib/renames';
-import { checkAttendanceDistance, ATTENDANCE_DISTANCE_RULES, ATTENDANCE_MAX_DISTANCE_M, getDepot } from './lib/geo';
+import { checkAttendanceDistance, attendanceDistanceView, ATTENDANCE_DISTANCE_RULES, ATTENDANCE_MAX_DISTANCE_M, getDepot } from './lib/geo';
 
 // AdminDashboard (pakai recharts) dan AdminMap (pakai leaflet) sengaja
 // dimuat "lazy" - hanya di-download saat Admin benar-benar membuka halaman
@@ -1212,6 +1212,7 @@ const AdminAttendance = ({
                     <th className="p-4">Jam Masuk</th>
                     <th className="p-4">Status</th>
                     <th className="p-4">Jam Pulang</th>
+                    <th className="p-4">Jarak ke Depot</th>
                     <th className="p-4 text-center">Lokasi</th>
                   </tr>
                 </thead>
@@ -1233,6 +1234,13 @@ const AdminAttendance = ({
                           )}
                         </td>
                         <td className="p-4 text-slate-600">{rec?.checkOutTime || (rec ? 'Belum Pulang' : '-')}</td>
+                        <td className="p-4">
+                          {(() => {
+                            const dv = rec ? attendanceDistanceView(u.cabang, rec.checkInLat, rec.checkInLng) : null;
+                            if (!dv) return <span className="text-slate-400">-</span>;
+                            return <span className={dv.far ? 'text-red-600 font-bold' : 'text-slate-600'} title={dv.far ? `Lebih dari ${ATTENDANCE_MAX_DISTANCE_M} m dari depot` : dv.known ? '' : 'Titik depot belum pasti atau lokasi tidak terbaca'}>{dv.text}{dv.far ? ' (jauh)' : ''}</span>;
+                          })()}
+                        </td>
                         <td className="p-4 text-center">
                           {rec ? (
                             <button onClick={() => openInGoogleMaps(rec.checkInLat, rec.checkInLng)} className="p-2 bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 inline-flex" title="Lihat lokasi absen masuk">
@@ -1244,7 +1252,7 @@ const AdminAttendance = ({
                     );
                   })}
                   {activePegawai.length === 0 && (
-                    <tr><td colSpan={6} className="p-6 text-center text-slate-400">Belum ada pegawai aktif untuk cabang ini.</td></tr>
+                    <tr><td colSpan={7} className="p-6 text-center text-slate-400">Belum ada pegawai aktif untuk cabang ini.</td></tr>
                   )}
                 </tbody>
               </table>
@@ -1256,7 +1264,54 @@ const AdminAttendance = ({
   );
 };
 
-const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets, businessTypes, onUpdateBusinessTypes, onRenameUserId }: { users: User[], setUsers: any, addAuditLog: any, targets: Target[], onUpdateTargets: (t: Target[]) => void, businessTypes: string[], onUpdateBusinessTypes: (b: string[]) => void, onRenameUserId?: (oldId: string, newId: string) => void }) => {
+// Data (kunjungan/absensi) yang ID pegawainya tidak cocok dengan akun mana pun, misalnya karena ID Login
+// diganti sebelum data ikut dipindah. Admin memilih akun tujuan, lalu datanya dipindahkan.
+const OrphanRecoveryCard = ({ users, visits, attendance, onMove }: {
+  users: User[], visits: Visit[], attendance: Attendance[], onMove?: (oldId: string, newId: string) => void
+}) => {
+  const [choice, setChoice] = useState<Record<string, string>>({});
+  const orphans = findOrphans(users.map(u => u.id), visits, attendance);
+  if (orphans.length === 0 || !onMove) return null;
+  const targets = users.filter(u => u.role === 'pegawai');
+  const move = (o: { id: string, visits: number, attendance: number }) => {
+    const to = targets.find(u => u.id === choice[o.id]);
+    if (!to) return;
+    if (!window.confirm(`Pindahkan ${o.visits} kunjungan dan ${o.attendance} absensi dari ID "${o.id}" ke akun ${to.name} (${to.id})?`)) return;
+    onMove(o.id, to.id);
+  };
+  return (
+    <Card className="p-6 border-l-4 border-l-amber-400">
+      <h3 className="font-bold text-slate-800 mb-1">Data Tanpa Pemilik</h3>
+      <p className="text-xs text-slate-500 mb-4">Data berikut memakai ID pegawai yang tidak ada lagi (biasanya karena ID Login diganti). Data tidak hilang. Pilih akun yang seharusnya memilikinya lalu pindahkan.</p>
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm whitespace-nowrap">
+          <thead className="bg-slate-100 text-slate-600 font-medium">
+            <tr><th className="p-3">ID Lama</th><th className="p-3 text-right">Kunjungan</th><th className="p-3 text-right">Absensi</th><th className="p-3">Terakhir</th><th className="p-3">Pindahkan ke</th><th className="p-3"></th></tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {orphans.map(o => (
+              <tr key={o.id}>
+                <td className="p-3 font-semibold text-slate-800">{o.id}</td>
+                <td className="p-3 text-right">{o.visits}</td>
+                <td className="p-3 text-right">{o.attendance}</td>
+                <td className="p-3 text-slate-500">{o.lastDate || '-'}</td>
+                <td className="p-3">
+                  <select value={choice[o.id] || ''} onChange={(e) => setChoice({ ...choice, [o.id]: e.target.value })} className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-sm" aria-label={`Akun tujuan untuk ${o.id}`}>
+                    <option value="">Pilih pegawai...</option>
+                    {targets.map(u => <option key={u.id} value={u.id}>{u.name} ({u.id}) - {u.cabang}</option>)}
+                  </select>
+                </td>
+                <td className="p-3"><button onClick={() => move(o)} disabled={!choice[o.id]} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold disabled:bg-slate-200 disabled:text-slate-400">Pindahkan</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+};
+
+const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets, businessTypes, onUpdateBusinessTypes, onRenameUserId, visits = [], attendance = [] }: { users: User[], setUsers: any, addAuditLog: any, targets: Target[], onUpdateTargets: (t: Target[]) => void, businessTypes: string[], onUpdateBusinessTypes: (b: string[]) => void, onRenameUserId?: (oldId: string, newId: string) => void, visits?: Visit[], attendance?: Attendance[] }) => {
   const [newBusinessType, setNewBusinessType] = useState('');
   const [showModal, setShowModal] = useState<'add' | 'edit' | 'reset' | null>(null);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
@@ -1412,6 +1467,8 @@ const AdminEmployees = ({ users, setUsers, addAuditLog, targets, onUpdateTargets
           </table>
         </div>
       </Card>
+
+      <OrphanRecoveryCard users={users} visits={visits} attendance={attendance} onMove={onRenameUserId} />
 
       <Card className="p-6">
         <h3 className="font-bold text-slate-800 mb-1">Kelola Jenis Usaha</h3>
@@ -2603,13 +2660,13 @@ export default function App() {
 
         <main className="flex-1 overflow-y-auto pb-20 md:pb-0">
           <Suspense fallback={<AdminSectionLoading />}>
-            {adminTab === 'dashboard' && <AdminDashboard visits={visits} users={users} attendance={attendance} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} />}
+            {adminTab === 'dashboard' && <AdminDashboard visits={visits} users={users} attendance={attendance} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} onOpenRecovery={() => setAdminTab('employees')} />}
             {adminTab === 'map' && <AdminMap visits={visits} users={users} />}
             {adminTab === 'reports' && <AdminReports visits={visits} users={users} targets={targets} attendance={attendance} onEditVisit={handleEditVisit} />}
             {adminTab === 'market' && <AdminMarket visits={visits} users={users} onSaveGeo={handleSaveGeo} />}
           </Suspense>
           {adminTab === 'attendance' && <AdminAttendance attendance={attendance} users={users} attendanceSettings={attendanceSettings} onUpdateSettings={handleUpdateAttendanceSettings} onRefresh={() => refreshDataRef.current(true)} lastSynced={lastSynced} settingsPending={settingsPending} />}
-          {adminTab === 'employees' && <AdminEmployees users={users} setUsers={handleUsersUpdate} addAuditLog={addAuditLog} targets={targets} onUpdateTargets={handleUpdateTargets} businessTypes={businessTypes} onUpdateBusinessTypes={handleUpdateBusinessTypes} onRenameUserId={handleRenameUserId} />}
+          {adminTab === 'employees' && <AdminEmployees users={users} setUsers={handleUsersUpdate} addAuditLog={addAuditLog} targets={targets} onUpdateTargets={handleUpdateTargets} businessTypes={businessTypes} onUpdateBusinessTypes={handleUpdateBusinessTypes} onRenameUserId={handleRenameUserId} visits={visits} attendance={attendance} />}
           {adminTab === 'customers' && <CustomerDatabase visits={visits} users={users} isAdmin={true} />}
           {adminTab === 'canvasing' && <AdminCanvasing user={user} users={users} businessTypes={businessTypes} visits={visits} targets={targets} onAddVisit={handleAddVisit} onEditVisit={handleEditVisit} onDeleteVisit={handleDeleteVisit} onUpdateTargets={handleUpdateTargets} />}
         </main>
