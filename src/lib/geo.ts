@@ -12,12 +12,12 @@ export interface Depot {
 
 // TITIK PUSAT DEPOT (dipakai sebagai pusat perhitungan radius).
 // Limbangan & Cibatu: dihitung dari Plus Code resmi Google Maps (ketelitian ~14 m).
-// Tasikmalaya: GANTI dengan koordinat pasti Jl. Ibrahim Adjie No.21 (klik kanan di
-// Google Maps > salin angka koordinat), lalu hapus baris `approx: true`.
+// Tasikmalaya: koordinat dari Google Maps untuk Jl. Ibrahim Adjie No.21.
+// Depot yang koordinatnya masih perkiraan bisa diberi `approx: true` (aturan jarak absen tidak diterapkan).
 export const DEPOTS: Depot[] = [
   { name: 'Limbangan', lat: -7.034563, lng: 107.982563, source: 'Plus Code XX8M+52R (Jl. Raya Limbangan Tengah, Balubur Limbangan)' },
   { name: 'Cibatu', lat: -7.097687, lng: 107.983688, source: 'Plus Code WX2M+WF8 (Jl. Arif Rahman Hakim, Keresek, Cibatu)' },
-  { name: 'Tasikmalaya', lat: -7.291111, lng: 108.196667, approx: true, source: 'PERKIRAAN: titik tengah Kec. Indihiang (belum titik pasti Jl. Ibrahim Adjie No.21)' },
+  { name: 'Tasikmalaya', lat: -7.299002969191016, lng: 108.20134341432923, source: 'Koordinat dari Google Maps (Jl. Ibrahim Adjie No.21, Indihiang)' },
 ];
 
 export const RADIUS_OPTIONS = [5, 10, 15, 20] as const;
@@ -277,4 +277,17 @@ export function checkAttendanceDistance(
     };
   }
   return { allowed: true, enforced: true, reason: 'ok', distanceM, depot, message: '' };
+}
+
+export interface AttendanceDistanceView { text: string; far: boolean; known: boolean; }
+
+// Jarak lokasi absen ke depot pegawai, untuk ditampilkan Admin (dihitung dari koordinat yang
+// sudah tersimpan, jadi berlaku juga untuk absen lama). "-" kalau tidak bisa dihitung.
+export function attendanceDistanceView(cabang: string | undefined | null, lat: unknown, lng: unknown): AttendanceDistanceView {
+  const depot = getDepot(cabang);
+  const c = checkLocation(lat, lng);
+  if (!depot || !c.valid) return { text: '-', far: false, known: false };
+  const m = haversineKm(depot.lat, depot.lng, c.lat as number, c.lng as number) * 1000;
+  if (depot.approx) return { text: `${formatDistance(m)}?`, far: false, known: false };
+  return { text: formatDistance(m), far: m > ATTENDANCE_MAX_DISTANCE_M, known: true };
 }

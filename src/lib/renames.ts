@@ -55,3 +55,26 @@ export interface TargetLike { scope: string; scopeId: string; scopeLabel: string
 export function renameInTargets<T extends TargetLike>(targets: T[], oldId: string, newId: string, newLabel: string): T[] {
   return targets.map(t => (t.scope === 'pegawai' && t.scopeId === oldId ? { ...t, scopeId: newId, scopeLabel: newLabel } : t));
 }
+
+export interface OrphanGroup { id: string; visits: number; attendance: number; lastDate: string; }
+
+// Mencari data (kunjungan/absensi) yang pegawaiId-nya tidak cocok dengan akun mana pun.
+// Biasanya akibat ID Login yang diganti sebelum data ikut dipindahkan.
+export function findOrphans(
+  userIds: string[],
+  visits: { pegawaiId: string; date: string }[],
+  attendance: { pegawaiId: string; date: string }[]
+): OrphanGroup[] {
+  if (userIds.length === 0) return [];
+  const known = new Set(userIds);
+  const groups: Record<string, OrphanGroup> = {};
+  const add = (id: string, date: string, kind: 'visits' | 'attendance') => {
+    if (!id || known.has(id)) return;
+    const g = groups[id] || (groups[id] = { id, visits: 0, attendance: 0, lastDate: '' });
+    g[kind]++;
+    if (date && date > g.lastDate) g.lastDate = date;
+  };
+  visits.forEach(v => add(v.pegawaiId, v.date, 'visits'));
+  attendance.forEach(a => add(a.pegawaiId, a.date, 'attendance'));
+  return Object.values(groups).sort((a, b) => (b.visits + b.attendance) - (a.visits + a.attendance));
+}
